@@ -1010,6 +1010,417 @@ def phase_aliases_samples(tmp: Path) -> None:
         stop_inproc(store, httpd)
 
 
+def phase_delete_accumulation(tmp: Path) -> None:
+    section("10. same-batch same-_id deletes accumulate; deleted paths -> 400")
+    data_dir = tmp / "store-delacc"
+    store, httpd, cli = start_inproc(str(data_dir), compact_every=1000)
+    try:
+        seed = encode_document([
+            ("_id", "multi"), ("keep", "K"),
+            ("obj", [("a", "A"), ("b", [("x", Int32(1)), ("y", "Y")]),
+                     ("c", "C")]),
+            ("top1", "T1"), ("top2", "T2"),
+        ])
+        status, resp, _ = cli.upload_bson(seed, "acc-seed")
+        check(status == 200 and resp["version"] == 1, "seed v1", (status, resp))
+
+        status, resp, _ = cli.json_call("POST", "/api/v1/delete", {
+            "request_id": "acc-del-1",
+            "operations": [
+                {"_id": "multi", "path": "obj.a"},
+                {"_id": "multi", "path": "obj.b.x"},
+                {"_id": "multi", "path": "top1"},
+            ],
+        })
+        check(status == 200 and resp["version"] == 2
+              and resp["documents_rewritten"] == 1,
+              "three ops on one _id commit as one version", (status, resp))
+        _, data, _ = cli.raw("GET", "/api/v1/documents/multi")
+        dd = decode_document(data)
+        check("a" not in dd["obj"] and "x" not in dd["obj"]["b"]
+              and dd["obj"]["b"]["y"] == "Y" and dd["obj"]["c"] == "C"
+              and "top1" not in dd and dd["top2"] == "T2" and dd["keep"] == "K",
+              "earlier deletions in the same batch are not lost", dd)
+
+        status, resp, _ = cli.json_call("POST", "/api/v1/delete", {
+            "request_id": "acc-del-1",
+            "operations": [
+                {"_id": "multi", "path": "obj.a"},
+                {"_id": "multi", "path": "obj.b.x"},
+                {"_id": "multi", "path": "top1"},
+            ],
+        })
+        check(status == 200 and resp["version"] == 2
+              and resp["idempotent"] is True,
+              "accumulated delete ticket replays to its version", resp)
+
+        status, obj, _ = cli.json_call("POST", "/api/v1/delete", {
+            "request_id": "acc-del-2",
+            "operations": [{"_id": "multi", "path": "obj.a"}],
+        })
+        check(status == 400 and obj.get("code") == "field_not_found",
+              "re-delete of a removed path -> 400", (status, obj))
+
+        before = cli.stats()["version"]
+        status, obj, _ = cli.json_call("POST", "/api/v1/delete", {
+            "request_id": "acc-del-3",
+            "operations": [
+                {"_id": "multi", "path": "obj"},
+                {"_id": "multi", "path": "obj.c"},
+            ],
+        })
+        check(status == 400 and obj.get("code") == "field_not_found",
+              "sub-path of batch-deleted subtree -> 400 whole batch",
+              (status, obj))
+        check(cli.stats()["version"] == before,
+              "rejected batch bumps no version")
+        status, rec, _ = cli.json_call("GET", "/api/v1/receipts/acc-del-3")
+        check(status == 404, "rejected batch leaves no receipt", (status, rec))
+        _, data, _ = cli.raw("GET", "/api/v1/documents/multi")
+        check("obj" in decode_document(data),
+              "rejected batch applied nothing (obj intact)")
+
+        status, resp, _ = cli.json_call("POST", "/api/v1/delete", {
+            "request_id": "acc-del-3",
+            "operations": [{"_id": "multi", "path": "top2"}],
+        })
+        check(status == 200 and resp["version"] == before + 1,
+              "unconsumed ticket reusable for a valid batch", (status, resp))
+    finally:
+        stop_inproc(store, httpd)
+
+
+def phase_export_retention_metadata(tmp: Path) -> None:
+    section("11. post-boundary versions stay exportable; metadata bounded")
+    data_dir = tmp / "store-retain"
+    store, httpd, cli = start_inproc(str(data_dir), compact_every=1000,
+                                     start_maint=False)
+    try:
+        for i in range(60):
+            doc = encode_document([
+                ("_id", f"hot-{i % 3}"), ("seq", Int64(i)),
+                ("blob", Binary(bytes((i + j) & 0xFF for j in range(2048)),
+                                0x00)),
+            ])
+            st, r, _ = cli.upload_bson(doc, f"ret-{i:03d}")
+            assert st == 200, (st, r)
+        st, comp, _ = cli.json_call("POST", "/api/v1/compact", {})
+        check(st == 200, "compaction after 60 updates", (st, comp))
+        boundary = cli.stats()["compaction"]["compacted_version"]
+        check(boundary == 60, "compaction boundary at 60", boundary)
+
+        for i in range(60, 70):
+            doc = encode_document([
+                ("_id", f"hot-{i % 3}"), ("seq", Int64(i)),
+                ("blob", Binary(bytes([i & 0xFF]) * 2048, 0x00)),
+            ])
+            st, r, _ = cli.upload_bson(doc, f"ret-{i:03d}")
+            assert st == 200, (st, r)
+
+        ok = True
+        for v in range(60, 71):
+            st, _data, hdrs = cli.export(version=v)
+            if st != 200 or hdrs.get("x-export-version") != str(v):
+                ok = False
+        check(ok, "every version >= boundary exports (no bogus 409)")
+        st, _d, _ = cli.export(version=59)
+        check(st == 409, "version older than boundary -> 409", st)
+
+        st, data, _ = cli.export(version=65)
+        exp_path = tmp / "ret-v65.bson"
+        exp_path.write_bytes(data)
+        recs = validate_stream(str(exp_path),
+                               max_doc_bytes=config.MAX_DOC_BYTES,
+                               max_depth=config.MAX_DEPTH)
+        got = {r.id: decode_document(data[r.offset:r.offset + r.length])
+               for r in recs}
+        check(int(got["hot-0"]["seq"]) == 63
+              and int(got["hot-1"]["seq"]) == 64
+              and int(got["hot-2"]["seq"]) == 62,
+              "historical version content exact",
+              {k: int(v["seq"]) for k, v in got.items()})
+
+        st = cli.stats()
+        check(st["receipts"] == 70, "all receipts retained", st["receipts"])
+        meta_bytes = sum(f.stat().st_size
+                         for f in (data_dir / "meta").glob("*.json"))
+        check(meta_bytes < 512 * 1024,
+              f"metadata bounded after compaction ({meta_bytes} bytes)",
+              meta_bytes)
+        budget = int(st["live_bytes"] * 1.2 + 2 * 1024 * 1024)
+        check(st["volume_bytes"] <= budget,
+              "volume within budget after compaction",
+              {"vol": st["volume_bytes"], "budget": budget})
+
+        first_doc = encode_document([
+            ("_id", "hot-0"), ("seq", Int64(0)),
+            ("blob", Binary(bytes((0 + j) & 0xFF for j in range(2048)), 0x00)),
+        ])
+        st, r, _ = cli.upload_bson(first_doc, "ret-000")
+        check(st == 200 and r["version"] == 1 and r["idempotent"] is True,
+              "oldest ticket replays v1 after slimming", (st, r))
+        st, r, _ = cli.upload_bson(encode_document([("_id", "x")]), "ret-000")
+        check(st == 409 and r.get("original_version") == 1,
+              "slimmed receipt still conflicts on a different body", (st, r))
+
+        st, comp, _ = cli.json_call("POST", "/api/v1/compact", {})
+        check(st == 200, "second compaction drains", (st, comp))
+        st = cli.stats()
+        budget = int(st["live_bytes"] * 1.2 + 2 * 1024 * 1024)
+        check(st["volume_bytes"] <= budget,
+              "volume within budget after second compaction",
+              {"vol": st["volume_bytes"], "budget": budget})
+        st, _d, _ = cli.export(version=65)
+        check(st == 409, "version below new boundary -> 409", st)
+        st, _d, _ = cli.export(version=70)
+        check(st == 200, "version at the new boundary exportable", st)
+    finally:
+        stop_inproc(store, httpd)
+
+
+def phase_truncation_fallback(tmp: Path) -> None:
+    section("12. truncated newest compact file -> fallback recovery on restart")
+    data_dir = tmp / "store-trunc"
+    port = free_port()
+    proc, log = start_subproc(data_dir, port)
+    cli = Client(port)
+    try:
+        cli.upload_bson(encode_document([("_id", "A"), ("v", Int32(1))]), "tr-a")
+        cli.upload_bson(encode_document([("_id", "B"), ("v", Int64(2))]), "tr-b")
+        st, comp, _ = cli.json_call("POST", "/api/v1/compact", {})
+        check(st == 200 and comp["compaction_result"]["generation"] == 1,
+              "compact gen1", (st, comp))
+        cli.upload_bson(encode_document([("_id", "C"), ("v", Int32(3))]), "tr-c")
+        st, comp, _ = cli.json_call("POST", "/api/v1/compact", {})
+        check(st == 200 and comp["compaction_result"]["generation"] == 2,
+              "compact gen2", (st, comp))
+        cli.upload_bson(encode_document([("_id", "D"), ("v", Int64(4))]), "tr-d")
+        st0 = cli.stats()
+        check(st0["version"] == 4 and st0["documents"] == 4,
+              "pre-kill state", st0)
+        kill_hard(proc)
+        log.close()
+
+        newest = data_dir / "compact" / "c0000000002.bson"
+        check(newest.is_file(), "gen2 compact file present on disk")
+        size = newest.stat().st_size
+        with open(newest, "r+b") as fh:
+            fh.truncate(size // 2)
+
+        proc, log = start_subproc(data_dir, port)
+        cli = Client(port)
+        st = cli.stats()
+        check(st["version"] == 4 and st["documents"] == 4,
+              "restart recovers all confirmed data via fallback", st)
+        check(st["compaction"]["generation"] == 1,
+              "fell back to the previous valid generation", st["compaction"])
+        ok = True
+        for _id, expect in (("A", 1), ("B", 2), ("C", 3), ("D", 4)):
+            status, data, _ = cli.raw("GET", f"/api/v1/documents/{_id}")
+            if status != 200 or int(decode_document(data)["v"]) != expect:
+                ok = False
+        check(ok, "all documents byte-intact after fallback")
+        st, r, _ = cli.upload_bson(
+            encode_document([("_id", "E"), ("v", Int32(5))]), "tr-e")
+        check(st == 200 and r["version"] == 5,
+              "version counter continues after fallback", (st, r))
+        st, rec, _ = cli.json_call("GET", "/api/v1/receipts/tr-c")
+        check(st == 200 and rec["receipt"]["version"] == 3,
+              "historical receipt survives the fallback restart", (st, rec))
+        st, r, _ = cli.upload_bson(
+            encode_document([("_id", "C"), ("v", Int32(3))]), "tr-c")
+        check(st == 200 and r["version"] == 3 and r["idempotent"] is True,
+              "same ticket + same body replays original version", (st, r))
+        st, r, _ = cli.upload_bson(
+            encode_document([("_id", "C"), ("v", Int32(33))]), "tr-c")
+        check(st == 409 and r.get("original_version") == 3,
+              "same ticket + different body -> 409", (st, r))
+        ok = True
+        for v in range(2, 6):
+            status, _data, _ = cli.export(version=v)
+            if status != 200:
+                ok = False
+        check(ok, "exports at/above the fallback boundary all work")
+        st, comp, _ = cli.json_call("POST", "/api/v1/compact", {})
+        check(st == 200 and comp["compaction_result"]["generation"] == 2,
+              "compaction after fallback republishes the freed generation",
+              (st, comp))
+        st = cli.stats()
+        check(st["disk_budget"]["within_budget"] is True,
+              "within disk budget after fallback compaction",
+              st["disk_budget"])
+        log.flush()
+        log_text = (data_dir / "server.log").read_text(errors="replace")
+        check("Traceback (most recent call last)" not in log_text,
+              "no tracebacks in server log during fallback recovery")
+    finally:
+        kill_hard(proc)
+        log.close()
+
+
+def phase_concurrent_zero_5xx(tmp: Path) -> None:
+    section("13. read/write/delete/export storm with compaction: zero 5xx")
+    data_dir = tmp / "store-storm"
+    store, httpd, cli = start_inproc(str(data_dir), compact_every=5)
+    errors: list[str] = []
+    err_lock = threading.Lock()
+    stop = threading.Event()
+    counts = {"w": 0, "d": 0, "r": 0, "e": 0, "c": 0}
+
+    def note(msg: str) -> None:
+        with err_lock:
+            if len(errors) < 20:
+                errors.append(msg)
+
+    def raw(method: str, path: str, body: bytes | None = None,
+            headers: dict[str, str] | None = None) -> tuple[int, bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", cli.port, timeout=30)
+        try:
+            conn.request(method, path, body=body, headers=headers or {})
+            resp = conn.getresponse()
+            return resp.status, resp.read()
+        except Exception as exc:  # noqa: BLE001
+            return -1, str(exc).encode()
+        finally:
+            conn.close()
+
+    def writer(tid: int) -> None:
+        i = 0
+        while not stop.is_set():
+            i += 1
+            doc = encode_document([
+                ("_id", f"s-{(i + tid) % 12:03d}"), ("seq", Int64(i)),
+                ("blob", Binary(bytes([(i + tid) & 0xFF]) * 512, 0x00)),
+                ("obj", [("a", "A"), ("b", [("x", Int32(1))]), ("c", "C")]),
+            ])
+            st, data = raw("POST", "/api/v1/bson", doc,
+                           {"Content-Type": "application/bson",
+                            "X-Request-Id": f"sw-{tid}-{i}"})
+            if st >= 500 or st < 0:
+                note(f"writer{tid}: HTTP {st} {data[:120]!r}")
+            else:
+                counts["w"] += 1
+
+    def deleter(tid: int) -> None:
+        i = 0
+        paths = ("obj.a", "obj.b.x", "obj.c", "obj")
+        while not stop.is_set():
+            i += 1
+            body = json.dumps({"operations": [
+                {"_id": f"s-{(i * 3 + tid) % 12:03d}",
+                 "path": paths[i % len(paths)]},
+            ]}).encode()
+            st, data = raw("POST", "/api/v1/delete", body,
+                           {"Content-Type": "application/json",
+                            "X-Request-Id": f"sd-{tid}-{i}"})
+            if st >= 500 or st < 0:  # 400/404 are legitimate outcomes
+                note(f"deleter{tid}: HTTP {st} {data[:120]!r}")
+            else:
+                counts["d"] += 1
+
+    def reader(tid: int) -> None:
+        i = 0
+        while not stop.is_set():
+            i += 1
+            st, data = raw("GET", f"/api/v1/documents/s-{(i + tid) % 12:03d}")
+            if st >= 500 or st < 0:
+                note(f"reader{tid}: HTTP {st} {data[:120]!r}")
+            else:
+                counts["r"] += 1
+            st, data = raw("GET", "/api/v1/stats")
+            if st >= 500 or st < 0:
+                note(f"reader{tid} stats: HTTP {st} {data[:120]!r}")
+
+    def exporter(tid: int) -> None:
+        i = 0
+        while not stop.is_set():
+            i += 1
+            st, data = raw("GET", "/api/v1/export")
+            if st >= 500 or st < 0:
+                note(f"exporter{tid}: HTTP {st} {data[:120]!r}")
+            elif st == 200:
+                counts["e"] += 1
+
+    def compactor() -> None:
+        i = 0
+        while not stop.is_set():
+            i += 1
+            path = "/api/v1/compact" if i % 2 else "/api/v1/compact?async=1"
+            st, data = raw("POST", path, b"{}",
+                           {"Content-Type": "application/json"})
+            if st >= 500 or st < 0:
+                note(f"compactor: HTTP {st} {data[:120]!r}")
+            else:
+                counts["c"] += 1
+            time.sleep(0.05)
+
+    try:
+        for i in range(12):
+            st, r, _ = cli.upload_bson(encode_document([
+                ("_id", f"s-{i:03d}"), ("seq", Int64(0)),
+                ("obj", [("a", "A"), ("b", [("x", Int32(1))]), ("c", "C")]),
+            ]), f"storm-seed-{i}")
+            assert st == 200, (st, r)
+
+        threads = []
+        for t in range(3):
+            threads.append(threading.Thread(target=writer, args=(t,),
+                                            daemon=True))
+        for t in range(2):
+            threads.append(threading.Thread(target=deleter, args=(t,),
+                                            daemon=True))
+        for t in range(3):
+            threads.append(threading.Thread(target=reader, args=(t,),
+                                            daemon=True))
+        threads.append(threading.Thread(target=exporter, args=(0,),
+                                        daemon=True))
+        threads.append(threading.Thread(target=compactor, daemon=True))
+        for t in threads:
+            t.start()
+
+        # Two slow exports must drain completely during the storm.
+        slow_results: list[str] = []
+        for s in range(2):
+            slow = SlowExport(cli.port, chunk=8192, delay=0.01)
+            slow.start()
+            slow.join(timeout=60)
+            if slow.is_alive() or slow.error is not None:
+                slow_results.append(f"slow{s}: {slow.error}")
+            else:
+                exp_path = tmp / f"storm-slow-{s}.bson"
+                exp_path.write_bytes(bytes(slow.body))
+                try:
+                    validate_stream(str(exp_path),
+                                    max_doc_bytes=config.MAX_DOC_BYTES,
+                                    max_depth=config.MAX_DEPTH)
+                    slow_results.append("ok")
+                except BSONError as exc:
+                    slow_results.append(f"slow{s} corrupt: {exc}")
+
+        time.sleep(2.0)
+        stop.set()
+        for t in threads:
+            t.join(timeout=15)
+
+        check(not errors, "zero 5xx/connection errors across the storm",
+              errors[:5])
+        check(all(r == "ok" for r in slow_results),
+              "slow exports drained complete and valid", slow_results)
+        check(counts["w"] > 5 and counts["d"] > 5 and counts["r"] > 5
+              and counts["c"] >= 1,
+              "storm actually exercised all operations", counts)
+
+        st, comp, _ = cli.json_call("POST", "/api/v1/compact", {})
+        check(st == 200, "final compaction after the storm", (st, comp))
+        st = cli.stats()
+        check(st["disk_budget"]["within_budget"] is True,
+              "within disk budget after the storm drains",
+              st["disk_budget"])
+    finally:
+        stop.set()
+        stop_inproc(store, httpd)
+
+
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="bson-selftest-"))
     print(f"selftest workdir: {tmp}")
@@ -1024,6 +1435,10 @@ def main() -> int:
         phase_restart_durability(tmp)
         phase_memory(tmp)
         phase_aliases_samples(tmp)
+        phase_delete_accumulation(tmp)
+        phase_export_retention_metadata(tmp)
+        phase_truncation_fallback(tmp)
+        phase_concurrent_zero_5xx(tmp)
     except Exception:  # noqa: BLE001
         import traceback
         traceback.print_exc()

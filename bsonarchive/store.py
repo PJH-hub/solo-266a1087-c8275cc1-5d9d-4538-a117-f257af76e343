@@ -19,8 +19,20 @@ Design guarantees relevant to the task:
   file; pinned files are never unlinked until the export drains.
 * Compaction rewrites the live state into one compact file, switches the
   index atomically under the state lock, replays tail commits, then garbage
-  collects unreferenced, unpinned files.  Once drained, on-disk bytes are
-  ≈ ``live_bytes`` plus small JSON metadata (the 1.2× + 2 MiB budget).
+  collects unreferenced, unpinned files.  The new compact file is pinned
+  until the index switch publishes it, and the whole GC scan runs under
+  the state lock, so concurrent reads/exports never lose a file mid-read.
+* Segments newer than the compaction boundary are retained while their
+  versions remain exportable (``?version=N`` back to the boundary); commit
+  manifests at or below the boundary are rewritten to slim idempotency
+  receipts and obsolete compaction manifests are collected, so metadata
+  stays bounded.  Once drained, on-disk bytes are ≈ ``live_bytes`` plus
+  small JSON metadata (the 1.2× + 2 MiB budget).
+* Recovery validates every compact generation against its manifest
+  (contiguity, size, per-document length prefixes).  A truncated/corrupt
+  newest generation is never bound: recovery falls back to the previous
+  valid generation (retained by the GC while the disk budget allows) and
+  replays the tail commit segments on top of it.
 * Parsing / copying is streaming; the only per-document memory is bounded by
   ``max_doc_bytes`` and the rewrite path streams one document at a time.
 """
@@ -32,6 +44,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import threading
 import time
 import uuid
@@ -201,6 +214,12 @@ class Store:
         self.compact_version = 0
         self.compact_base: dict[str, Loc] = {}
 
+        # Previous valid compaction generation, retained (disk budget
+        # permitting) so that recovery can fall back to it when the newest
+        # compact file is truncated/corrupt instead of binding bad data.
+        self.prev_compact_gen = 0
+        self.prev_compact_version = 0
+
         # Compaction observability.
         self.compact_active = False
         self.compact_runs = 0
@@ -234,13 +253,60 @@ class Store:
     def _path(self, rel: str) -> str:
         return os.path.join(self.data_dir, rel.replace("/", os.sep))
 
+    def _compact_file_valid(self, data_rel: str,
+                            manifest: dict[str, Any]) -> bool:
+        """Structural check of a compact data file against its manifest.
+
+        A compact file is an exact concatenation of its entries starting at
+        offset 0, so truncation (or any tail corruption) is detected by
+        comparing sizes, and every entry's length prefix must match the
+        recorded length.  Anything suspicious makes the generation
+        ineligible as a recovery base.
+        """
+        path = self._path(data_rel)
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return False
+        entries = manifest.get("entries")
+        if not isinstance(entries, list):
+            return False
+        total = 0
+        try:
+            with open(path, "rb") as fh:
+                for entry in entries:
+                    off = int(entry["offset"])
+                    length = int(entry["length"])
+                    if off != total or length < 5:
+                        return False
+                    fh.seek(off)
+                    head = fh.read(4)
+                    if len(head) != 4:
+                        return False
+                    if struct.unpack("<i", head)[0] != length:
+                        return False
+                    total += length
+        except (OSError, KeyError, TypeError, ValueError):
+            return False
+        if total != size:
+            return False
+        live = manifest.get("live_bytes")
+        if live is not None and int(live) != size:
+            return False
+        return True
+
     def _recover(self) -> None:
-        # 1) Newest valid compact manifest is the base snapshot.
-        compact_manifests: list[tuple[int, dict[str, Any]]] = []
         try:
             names = os.listdir(self.meta_dir)
         except FileNotFoundError:
             names = []
+
+        # 1) Newest *valid* compact manifest is the base snapshot.  A
+        #    truncated/corrupt newest generation is skipped in favour of the
+        #    previous valid one (kept by the GC exactly for this fallback),
+        #    so a bad file is never bound and tail commits replay on top of
+        #    the older-but-sound base.
+        valid_gens: list[tuple[int, dict[str, Any]]] = []
         for name in names:
             m = _C_RE.search(name)
             if not m:
@@ -251,24 +317,30 @@ class Store:
                     manifest = json.loads(fh.read().decode("utf-8"))
             except (OSError, ValueError):
                 continue
-            data_rel = manifest.get("file") or f"compact/c{gen:010d}.bson"
-            if not os.path.isfile(self._path(data_rel)):
+            if not isinstance(manifest, dict):
                 continue
-            compact_manifests.append((gen, manifest))
+            data_rel = manifest.get("file") or f"compact/c{gen:010d}.bson"
+            if self._compact_file_valid(data_rel, manifest):
+                valid_gens.append((gen, manifest))
+        valid_gens.sort(key=lambda x: x[0])
 
-        if compact_manifests:
-            compact_manifests.sort(key=lambda x: x[0])
-            gen, manifest = compact_manifests[-1]
+        if valid_gens:
+            gen, manifest = valid_gens[-1]
             self.compact_gen = gen
             self.compact_version = int(manifest.get("version", 0))
             self.compact_last_generation = gen
             self.compact_last_version = self.compact_version
-            self.compact_last_live_bytes = int(manifest.get("live_bytes", 0))
+            self.compact_last_live_bytes = int(
+                manifest.get("live_bytes", 0) or 0)
             self.compact_base = {
                 e["_id"]: Loc(e["file"], int(e["offset"]), int(e["length"]))
                 for e in manifest.get("entries", [])
             }
             self.idx = dict(self.compact_base)
+            if len(valid_gens) >= 2:
+                pgen, pmanifest = valid_gens[-2]
+                self.prev_compact_gen = pgen
+                self.prev_compact_version = int(pmanifest.get("version", 0))
 
         # 2) Version commit manifests are the receipt log and tail deltas.
         version_manifests: list[dict[str, Any]] = []
@@ -281,6 +353,8 @@ class Store:
                     manifest = json.loads(fh.read().decode("utf-8"))
             except (OSError, ValueError):
                 continue
+            if not isinstance(manifest, dict) or "version" not in manifest:
+                continue
             version_manifests.append(manifest)
 
         for manifest in sorted(version_manifests,
@@ -292,12 +366,18 @@ class Store:
                 # First writer wins; manifests are version-unique anyway.
                 self.receipts.setdefault(ticket, manifest)
             if n > self.compact_version:
-                for e in manifest.get("entries", []):
-                    self.idx[e["_id"]] = Loc(
-                        e["file"], int(e["offset"]), int(e["length"]))
+                entries = manifest.get("entries", [])
+                files = {e.get("file") for e in entries}
+                if all(f and os.path.isfile(self._path(f)) for f in files):
+                    for e in entries:
+                        self.idx[e["_id"]] = Loc(
+                            e["file"], int(e["offset"]), int(e["length"]))
+                # else: the segment was reclaimed/corrupt after a fallback;
+                # the receipt and the version counter survive regardless.
 
-        if self.commits:
-            self.version = max(self.commits)
+        # The version counter never moves backwards, even if the newest
+        # commit manifests were lost but a compaction boundary exists.
+        self.version = max([self.compact_version, *self.commits])
 
         # 3) Remove staging leftovers from processes killed mid-commit.
         try:
@@ -520,21 +600,30 @@ class Store:
             entries: list[dict[str, Any]] = []
             details: list[dict[str, Any]] = []
             affected: set[str] = set()
+            # Latest per-document bytes within this batch.  Operations on
+            # the same _id accumulate in order: each op edits the output of
+            # the previous one, so a path (or sub-path) removed earlier in
+            # the batch is genuinely gone and re-touching it fails the
+            # whole batch with 400 before anything is committed.
+            current_docs: dict[str, bytes] = {}
             try:
                 with open(staging, "wb") as out:
                     for index, op in enumerate(operations):
                         doc_id = op["_id"]
                         path = op["path"]
-                        loc = base.get(doc_id)
-                        if loc is None:
-                            raise StoreError(
-                                404, "document_not_found",
-                                f"operation {index}: document {doc_id!r} "
-                                "does not exist",
-                                op_index=index, _id=doc_id, path=path,
-                            )
-                        original = self._read_loc(loc)
+                        original = current_docs.get(doc_id)
+                        if original is None:
+                            loc = base.get(doc_id)
+                            if loc is None:
+                                raise StoreError(
+                                    404, "document_not_found",
+                                    f"operation {index}: document {doc_id!r} "
+                                    "does not exist",
+                                    op_index=index, _id=doc_id, path=path,
+                                )
+                            original = self._read_loc(loc)
                         rewritten = delete_dot_path(original, path)
+                        current_docs[doc_id] = rewritten
                         off = out.tell()
                         out.write(rewritten)
                         entries.append({
@@ -672,7 +761,13 @@ class Store:
             if loc is None:
                 return None, 0
             length = loc.length
-        return self._read_loc(loc), length
+            # Pin the data file before dropping the state lock so the GC
+            # cannot reclaim it between the index lookup and the read.
+            self.pins.acquire({loc.file})
+        try:
+            return self._read_loc(loc), length
+        finally:
+            self.pins.release({loc.file})
 
     def list_documents(self) -> list[dict[str, Any]]:
         with self.lock:
@@ -723,61 +818,71 @@ class Store:
         os.makedirs(self.compact_dir, exist_ok=True)
         os.makedirs(self.tmp_dir, exist_ok=True)
 
-        entries: list[dict[str, Any]] = []
-        live_bytes = 0
-        with open(tmp_path, "wb") as out:
-            for doc_id in sorted(snapshot):
-                loc = snapshot[doc_id]
-                data = self._read_loc(loc)
-                off = out.tell()
-                out.write(data)
-                entries.append({
-                    "_id": doc_id, "file": c_rel,
-                    "offset": off, "length": len(data),
-                })
-                live_bytes += len(data)
-            out.flush()
-            os.fsync(out.fileno())
+        # Pin the (not yet existing) compact file for the whole write ->
+        # rename -> manifest -> index-switch sequence.  The GC consults the
+        # pin registry under the state lock, so a pinned file can never be
+        # unlinked out from under the compaction that is publishing it.
+        self.pins.acquire({c_rel})
+        try:
+            entries: list[dict[str, Any]] = []
+            live_bytes = 0
+            with open(tmp_path, "wb") as out:
+                for doc_id in sorted(snapshot):
+                    loc = snapshot[doc_id]
+                    data = self._read_loc(loc)
+                    off = out.tell()
+                    out.write(data)
+                    entries.append({
+                        "_id": doc_id, "file": c_rel,
+                        "offset": off, "length": len(data),
+                    })
+                    live_bytes += len(data)
+                out.flush()
+                os.fsync(out.fileno())
 
-        final_c = self._path(c_rel)
-        os.replace(tmp_path, final_c)
-        fsync_file(final_c)
-        fsync_dir(self.compact_dir)
+            final_c = self._path(c_rel)
+            os.replace(tmp_path, final_c)
+            fsync_file(final_c)
+            fsync_dir(self.compact_dir)
 
-        manifest = {
-            "generation": gen,
-            "version": version_at_start,
-            "file": c_rel,
-            "entries": entries,
-            "live_bytes": live_bytes,
-            "created_at": now_iso(),
-        }
-        self._write_json_atomic("meta", f"c{gen:010d}.json", manifest)
-
-        with self.lock:
-            new_idx: dict[str, Loc] = {
-                e["_id"]: Loc(c_rel, int(e["offset"]), int(e["length"]))
-                for e in entries
+            manifest = {
+                "generation": gen,
+                "version": version_at_start,
+                "file": c_rel,
+                "entries": entries,
+                "live_bytes": live_bytes,
+                "created_at": now_iso(),
             }
-            # Replay commits that landed while compaction was writing.
-            for n in range(version_at_start + 1, self.version + 1):
-                commit = self.commits.get(n)
-                if commit is None:
-                    continue
-                for e in commit.get("entries", []):
-                    new_idx[e["_id"]] = Loc(
-                        e["file"], int(e["offset"]), int(e["length"]))
+            self._write_json_atomic("meta", f"c{gen:010d}.json", manifest)
 
-            self.idx = new_idx
-            self.compact_gen = gen
-            self.compact_version = version_at_start
-            self.compact_base = {
-                e["_id"]: Loc(c_rel, int(e["offset"]), int(e["length"]))
-                for e in entries
-            }
-            self.compact_last_generation = gen
-            self.compact_last_version = version_at_start
-            self.compact_last_live_bytes = live_bytes
+            with self.lock:
+                new_idx: dict[str, Loc] = {
+                    e["_id"]: Loc(c_rel, int(e["offset"]), int(e["length"]))
+                    for e in entries
+                }
+                # Replay commits that landed while compaction was writing.
+                for n in range(version_at_start + 1, self.version + 1):
+                    commit = self.commits.get(n)
+                    if commit is None:
+                        continue
+                    for e in commit.get("entries", []):
+                        new_idx[e["_id"]] = Loc(
+                            e["file"], int(e["offset"]), int(e["length"]))
+
+                self.idx = new_idx
+                self.prev_compact_gen = self.compact_gen
+                self.prev_compact_version = self.compact_version
+                self.compact_gen = gen
+                self.compact_version = version_at_start
+                self.compact_base = {
+                    e["_id"]: Loc(c_rel, int(e["offset"]), int(e["length"]))
+                    for e in entries
+                }
+                self.compact_last_generation = gen
+                self.compact_last_version = version_at_start
+                self.compact_last_live_bytes = live_bytes
+        finally:
+            self.pins.release({c_rel})
 
         return {
             "generation": gen,
@@ -787,14 +892,86 @@ class Store:
             "compact_file": c_rel,
         }
 
-    def gc_obsolete(self) -> list[str]:
-        """Delete data files no longer reachable from the index and unpinned."""
-        with self.lock:
-            referenced = {loc.file for loc in self.idx.values()}
+    @staticmethod
+    def _slim_commit(manifest: dict[str, Any]) -> dict[str, Any]:
+        """Strip replay data from a commit manifest, keeping the receipt.
+
+        The per-document ``entries`` list (and per-operation ``details``)
+        are only needed to reconstruct versions at or below the compaction
+        retention boundary, which never happens; the idempotency receipt
+        (``request_id`` / ``body_sha256`` / ``kind`` / ``version``) must
+        survive forever so historical tickets keep resolving after
+        compaction and across restarts.
+        """
+        slim = {
+            "version": manifest.get("version"),
+            "request_id": manifest.get("request_id"),
+            "kind": manifest.get("kind"),
+            "body_sha256": manifest.get("body_sha256"),
+            "created_at": manifest.get("created_at"),
+            "slim": True,
+        }
+        result = manifest.get("result")
+        if isinstance(result, dict):
+            slim["result"] = {k: v for k, v in result.items()
+                              if k != "details"}
+        return slim
+
+    def _gc_pass_locked(self, keep_prev_gen: bool) -> list[str]:
+        """One garbage-collection pass.  Caller must hold ``self.lock``.
+
+        Retained on disk:
+
+        * every data file referenced by the live index;
+        * every pinned file (in-flight exports, reads, compactions);
+        * every segment needed to replay versions newer than the retention
+          boundary (so ``?version=N`` exports back to the compaction
+          boundary keep working);
+        * the newest compaction generation, plus (``keep_prev_gen``) the
+          previous one as a recovery fallback.
+
+        Commit manifests at or below the retention boundary are rewritten
+        to slim receipts; compaction manifests older than the retained
+        generations are removed.  This bounds metadata growth regardless of
+        commit frequency.
+        """
+        referenced = {loc.file for loc in self.idx.values()}
         pinned = self.pins.pinned_files()
-        keep = referenced | pinned
+
+        if keep_prev_gen and self.prev_compact_gen > 0:
+            keep_boundary = self.prev_compact_version
+            keep_gens = {self.compact_gen, self.prev_compact_gen}
+        else:
+            keep_boundary = self.compact_version
+            keep_gens = {self.compact_gen}
+
+        replay_files: set[str] = set()
+        for n, commit in self.commits.items():
+            if n > keep_boundary:
+                for e in commit.get("entries", []):
+                    replay_files.add(e["file"])
+
+        keep = referenced | pinned | replay_files
         removed: list[str] = []
 
+        # 1) Slim commit manifests at or below the retention boundary.
+        for n in sorted(self.commits):
+            if n > keep_boundary:
+                continue
+            manifest = self.commits[n]
+            if manifest.get("slim"):
+                continue
+            slimmed = self._slim_commit(manifest)
+            try:
+                self._write_json_atomic("meta", f"v{n:010d}.json", slimmed)
+            except OSError:
+                continue
+            self.commits[n] = slimmed
+            ticket = slimmed.get("request_id")
+            if ticket and self.receipts.get(ticket) is manifest:
+                self.receipts[ticket] = slimmed
+
+        # 2) Reclaim unreferenced, unpinned data files.
         for subdir, pattern in (("segments", _VDATA_RE),
                                 ("compact", _CDATA_RE)):
             directory = os.path.join(self.data_dir, subdir)
@@ -806,6 +983,10 @@ class Store:
                 rel = f"{subdir}/{name}"
                 if rel in keep:
                     continue
+                if subdir == "compact":
+                    gen_match = re.search(r"c(\d{10})\.bson$", name)
+                    if gen_match and int(gen_match.group(1)) in keep_gens:
+                        continue
                 try:
                     os.unlink(os.path.join(directory, name))
                     removed.append(rel)
@@ -814,9 +995,31 @@ class Store:
                 except OSError:
                     continue
 
-        # Reap crash leftovers in tmp (never touch files that are actively
-        # being written by another thread; our own staging names are unique
-        # and short-lived, so stale tmp files are safe to remove).
+        # 3) Drop compaction manifests older than the retained generations
+        #    (never touch newer ones: an in-flight compaction publishes its
+        #    manifest before switching the index).
+        try:
+            meta_names = os.listdir(self.meta_dir)
+        except FileNotFoundError:
+            meta_names = []
+        for name in meta_names:
+            m = _C_RE.search(name)
+            if not m:
+                continue
+            gen = int(m.group(1))
+            if gen in keep_gens or gen > self.compact_gen:
+                continue
+            try:
+                os.unlink(os.path.join(self.meta_dir, name))
+                removed.append(f"meta/{name}")
+            except FileNotFoundError:
+                continue
+            except OSError:
+                continue
+
+        # 4) Reap crash leftovers in tmp (never touch files that are
+        #    actively being written; staging names are unique and
+        #    short-lived, so only old leftovers are removed).
         try:
             for name in os.listdir(self.tmp_dir):
                 if name.startswith("."):
@@ -835,9 +1038,33 @@ class Store:
         except FileNotFoundError:
             pass
 
-        if removed:
-            self._invalidate_volume()
         return removed
+
+    def gc_obsolete(self) -> list[str]:
+        """Delete files no longer reachable, keeping the disk budget.
+
+        The whole pass runs under the state lock so the referenced set,
+        the pin registry and the compaction generation cannot change
+        mid-scan; readers/snapshots pin their files under the same lock.
+
+        The previous compaction generation is retained as a recovery
+        fallback while the volume stays within ``1.2 * live + 2 MiB``; if
+        the budget is exceeded the pass escalates and reclaims it too.
+        """
+        with self.lock:
+            removed = self._gc_pass_locked(keep_prev_gen=True)
+            live = sum(loc.length for loc in self.idx.values())
+            budget = int(live * 1.2 + 2 * 1024 * 1024)
+            if self.volume_bytes(force=True) > budget \
+                    and self.prev_compact_gen > 0:
+                removed += self._gc_pass_locked(keep_prev_gen=False)
+                # The fallback generation was reclaimed under disk
+                # pressure; stop retaining segments for it.
+                self.prev_compact_gen = 0
+                self.prev_compact_version = 0
+            if removed:
+                self._invalidate_volume()
+            return removed
 
     # -- observability -----------------------------------------------------
 
