@@ -1,0 +1,210 @@
+{
+  "generated_at": "2026-12-10T20:46:40Z",
+  "bson_spec": "BSON 1.1",
+  "generator": "tools/make_samples.py",
+  "limits": {
+    "max_doc_bytes": 16777216,
+    "max_depth": 64
+  },
+  "allowed_types": [
+    "string(0x02)",
+    "document(0x03)",
+    "binary(0x05)",
+    "boolean(0x08)",
+    "int32(0x10)",
+    "int64(0x12)"
+  ],
+  "valid": [
+    {
+      "file": "nested_valid.bson",
+      "bytes": 1610,
+      "documents": 3,
+      "ids": [
+        "root-001",
+        "root-002",
+        "root-003"
+      ],
+      "offsets": [
+        0,
+        815,
+        1505
+      ]
+    },
+    {
+      "file": "deep_at_limit.bson",
+      "bytes": 558,
+      "documents": 1,
+      "ids": [
+        "deep-chain"
+      ],
+      "note": "nesting at exactly max_depth=64 accepted"
+    }
+  ],
+  "malformed": [
+    {
+      "file": "malformed/bad_bool_value.bson",
+      "bytes": 10,
+      "actual": {
+        "ok": false,
+        "code": "bad_boolean",
+        "reason": "invalid boolean byte 0x02 at offset 8 (only 0x00/0x01 are valid)",
+        "offset": 8
+      },
+      "expected_code": "bad_boolean"
+    },
+    {
+      "file": "malformed/bad_id_type.bson",
+      "bytes": 14,
+      "actual": {
+        "ok": false,
+        "code": "bad_id_type",
+        "reason": "top-level _id must be a BSON string, but found type 0x10 (int32) at offset 4",
+        "offset": 4
+      },
+      "expected_code": "bad_id_type"
+    },
+    {
+      "file": "malformed/bad_length.bson",
+      "bytes": 7,
+      "actual": {
+        "ok": false,
+        "code": "bad_document_length",
+        "reason": "invalid BSON document length 3 at offset 0 (minimum valid length is 5)",
+        "offset": 0
+      },
+      "expected_code": "bad_document_length"
+    },
+    {
+      "file": "malformed/bad_type_double.bson",
+      "bytes": 16,
+      "actual": {
+        "ok": false,
+        "code": "unsupported_type",
+        "reason": "unsupported BSON element type 0x01 (double) at offset 4; allowed: string(0x02), document(0x03), binary(0x05), boolean(0x08), int32(0x10), int64(0x12)",
+        "offset": 4
+      },
+      "expected_code": "unsupported_type"
+    },
+    {
+      "file": "malformed/bad_utf8_key.bson",
+      "bytes": 15,
+      "actual": {
+        "ok": false,
+        "code": "bad_utf8",
+        "reason": "invalid UTF-8 in field key at byte offset 5: invalid start byte",
+        "offset": 5
+      },
+      "expected_code": "bad_utf8"
+    },
+    {
+      "file": "malformed/bad_utf8_string.bson",
+      "bytes": 15,
+      "actual": {
+        "ok": false,
+        "code": "bad_utf8",
+        "reason": "invalid UTF-8 in string value at byte offset 11: invalid start byte",
+        "offset": 11
+      },
+      "expected_code": "bad_utf8"
+    },
+    {
+      "file": "malformed/document_too_large.bson",
+      "bytes": 4,
+      "actual": {
+        "ok": false,
+        "code": "document_too_large",
+        "reason": "document length 16777217 (16777217 bytes) exceeds the single-document limit 16777216 bytes",
+        "offset": 0
+      },
+      "expected_code": "document_too_large"
+    },
+    {
+      "file": "malformed/duplicate_key.bson",
+      "bytes": 39,
+      "actual": {
+        "ok": false,
+        "code": "duplicate_key",
+        "reason": "duplicate BSON key 'a' at the same document level (second occurrence starts at offset 25)",
+        "offset": 25
+      },
+      "expected_code": "duplicate_key"
+    },
+    {
+      "file": "malformed/empty.bson",
+      "bytes": 0,
+      "actual": {
+        "ok": false,
+        "code": "empty_stream",
+        "reason": "empty BSON stream: expected at least one BSON document",
+        "offset": 0
+      },
+      "expected_code": "empty_stream"
+    },
+    {
+      "file": "malformed/empty_id.bson",
+      "bytes": 22,
+      "actual": {
+        "ok": false,
+        "code": "empty_id",
+        "reason": "top-level _id must be a non-empty string",
+        "offset": 13
+      },
+      "expected_code": "empty_id"
+    },
+    {
+      "file": "malformed/missing_id.bson",
+      "bytes": 29,
+      "actual": {
+        "ok": false,
+        "code": "missing_id",
+        "reason": "document at offset 0 is missing a top-level non-empty string _id",
+        "offset": 0
+      },
+      "expected_code": "missing_id"
+    },
+    {
+      "file": "malformed/missing_terminator.bson",
+      "bytes": 4,
+      "actual": {
+        "ok": false,
+        "code": "missing_terminator",
+        "reason": "missing 0x00 document terminator (stream ended before the declared document length was consumed)",
+        "offset": 4
+      },
+      "expected_code": "missing_terminator"
+    },
+    {
+      "file": "malformed/second_doc_bad.bson",
+      "bytes": 54,
+      "actual": {
+        "ok": false,
+        "code": "duplicate_key",
+        "reason": "duplicate BSON key 'k' at the same document level (second occurrence starts at offset 45)",
+        "offset": 45
+      },
+      "expected_code": "duplicate_key"
+    },
+    {
+      "file": "malformed/too_deep.bson",
+      "bytes": 566,
+      "actual": {
+        "ok": false,
+        "code": "depth_exceeded",
+        "reason": "document nesting depth 65 exceeds the depth limit 64",
+        "offset": 475
+      },
+      "expected_code": "depth_exceeded"
+    },
+    {
+      "file": "malformed/truncated_value.bson",
+      "bytes": 14,
+      "actual": {
+        "ok": false,
+        "code": "truncated",
+        "reason": "truncated BSON: needed 10 bytes at offset 14, only 3 available",
+        "offset": 14
+      },
+      "expected_code": "truncated"
+    }
+  ]
+}

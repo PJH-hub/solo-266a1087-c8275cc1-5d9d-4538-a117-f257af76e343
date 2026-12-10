@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+*.pyc
+.data/
+data/
+*.log
+/tmp/
+.DS_Store

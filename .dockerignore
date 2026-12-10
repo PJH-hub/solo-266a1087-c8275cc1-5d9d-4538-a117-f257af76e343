@@ -1,0 +1,12 @@
+.git
+.gitignore
+**/__pycache__/
+*.py[cod]
+*.pyc
+.data/
+data/
+tmp/
+*.log
+/tmp/
+selftest-workdir/
+.DS_Store
